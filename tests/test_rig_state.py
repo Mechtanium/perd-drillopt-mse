@@ -58,3 +58,15 @@ def test_classify_dataframe():
     df_filtered = classifier.filter_active_drilling(df_classified)
     assert len(df_filtered) == 1
     assert df_filtered["depth"].iloc[0] == 1000.0
+
+
+def test_row_and_dataframe_classification_agree():
+    import itertools
+    classifier = RigStateClassifier()
+    combos = list(itertools.product([0.0, 20.0], [0.0, 100.0], [0.0, 400.0], [0.0, 10.0]))
+    df = pd.DataFrame(combos, columns=["wob", "rpm", "flow", "rop"])
+    vec = classifier.classify_dataframe(df)["rig_state"].tolist()
+    rows = [classifier.classify_row(*c).value for c in combos]
+    assert vec == rows
+    # On bottom, pumping and rotating but not penetrating -> REAMING in both paths
+    assert classifier.classify_row(wob=20.0, rpm=100.0, flow=400.0, rop=0.0) == RigState.REAMING

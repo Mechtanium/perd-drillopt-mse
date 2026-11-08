@@ -187,7 +187,7 @@ def detect_pore_pressure_anomaly(
     """Detect abnormal pore pressure trend deviations from the Normal Compaction Trend.
 
     A significant drop of Dc below the normal compaction line (Dc_norm - Dc > threshold)
-    is the primary real-time signature of entering under-compacted, overpressured shale.
+    is a classic drilling-data indicator of entering under-compacted, overpressured shale.
 
     Args:
         depth: Well depth array.

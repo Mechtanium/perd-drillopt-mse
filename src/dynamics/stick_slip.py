@@ -1,18 +1,27 @@
-"""Torsional vibration and stick-slip dynamics analysis.
+"""Torsional vibration and stick-slip analysis on time-indexed data.
 
 Implements:
 - Stick-Slip Severity Index (SSI) calculation and classification.
-- Drillstring torsional natural resonance frequency (f0 = c_s / (4 * L)).
-- High-frequency FFT spectral decomposition and Welch Power Spectral Density (PSD).
-- Resonance proximity detection.
+- Drillstring torsional natural frequency estimate (f0 = c_s / (4 * L)).
+- FFT amplitude spectrum and Welch Power Spectral Density (PSD).
+- Resonance proximity check.
+- ``analyze_stick_slip_window``: SSI + dominant frequency from a time window.
+
+Scope: every function here expects a **time series** sampled uniformly in seconds
+(e.g. downhole bit RPM or surface torque at >= 1 Hz). Stick-slip periods are a few
+seconds, so a depth-indexed log (one sample per 0.2 m, i.e. every ~30-60 s while
+drilling) aliases the phenomenon and must not be fed to these functions. SSI should
+be computed from downhole (bit) RPM: with a speed-controlled top drive the surface
+RPM stays almost constant during stick-slip and the oscillation shows up in surface
+torque instead.
+
+The SSI thresholds used here (0.5 and 1.0) are this project's own classification
+bands; SSI = 1.0 corresponds to the bit momentarily stopping when the oscillation is
+symmetric about the mean. They are not an IADC standard.
 
 References:
-    - Kyllingstad, A., & Halsey, G. W. (1988). A Study of Drillstring Torque Fluctuations.
-      SPE Drilling Engineering, 3(04), 367-374.
-    - Brett, J. F. (1992). The Genesis of Torsional Drillstring Vibrations.
+    - Brett, J. F. (1992). The Genesis of Bit-Induced Torsional Drillstring Vibrations.
       SPE Drilling Engineering, 7(03), 168-174.
-    - Jansen, J. D., & van den Steen, L. (1995). Active Damping of Torsional Drillstring
-      Vibrations. SPE Drilling & Completion, 10(04), 250-254.
 """
 
 from dataclasses import dataclass
@@ -101,8 +110,11 @@ def compute_rolling_stick_slip_index(
 ) -> Union[np.ndarray, pd.Series]:
     """Calculate rolling Stick-Slip Severity Index over a sliding window.
 
+    The window must span at least one full stick-slip period (typically 2-10 s),
+    so ``window_samples`` should be chosen from the sampling rate of the series.
+
     Args:
-        rpm: Continuous RPM time series.
+        rpm: Uniformly sampled downhole RPM time series.
         window_samples: Number of samples in the rolling calculation window.
 
     Returns:
@@ -131,9 +143,9 @@ def compute_rolling_stick_slip_index(
 def classify_stick_slip_severity(
     ssi: Union[float, int, np.ndarray, pd.Series],
 ) -> Union[str, np.ndarray, pd.Series]:
-    """Classify stick-slip severity according to standard industry thresholds.
+    """Classify stick-slip severity using this project's thresholds.
 
-    Thresholds:
+    Thresholds (project convention, not an industry standard):
         - SSI < 0.5: 'Mild'
         - 0.5 <= SSI < 1.0: 'Moderate'
         - SSI >= 1.0: 'Severe'
@@ -179,9 +191,13 @@ def drillstring_torsional_natural_frequency(
 ) -> Tuple[float, float, List[float]]:
     """Estimate drillstring natural torsional resonance frequency and harmonics.
 
-    For a drillpipe string fixed at surface (rotary table / top drive) and free/cutting
-    at bottom, the fundamental torsional resonance frequency f0 (quarter-wave mode) is:
+    For a uniform drillpipe string fixed at surface (rotary table / top drive) and
+    free at the bottom, the fundamental torsional frequency (quarter-wave mode) is:
         f0 = c_s / (4 * L)
+
+    This ignores the BHA: a heavy BHA on a long string behaves closer to a torsional
+    pendulum (f = sqrt(k / J) / (2 pi)), whose frequency is lower than c_s / (4 L).
+    Use this value only as a first-order screening estimate.
 
     Harmonics (quarter-wave odd modes):
         f_n = (2n - 1) * f0,  for n = 1, 2, 3...
@@ -227,11 +243,12 @@ def analyze_torsional_fft(
     sampling_rate: float,
     detrend: bool = True,
 ) -> SpectralAnalysisResult:
-    """Perform Fast Fourier Transform (FFT) on high-frequency torque or RPM time-series.
+    """Perform a Hann-windowed FFT on a uniformly sampled torque or RPM time series.
 
     Args:
-        signal: 1D array-like signal (e.g. Surface Torque in ft-lbf or Downhole RPM).
-        sampling_rate: Sampling frequency in Hertz (Hz, samples per second).
+        signal: 1D array-like time series (e.g. surface torque in ft-lbf or bit RPM).
+        sampling_rate: Sampling frequency in Hz (samples per second). Not valid for
+            depth-indexed data.
         detrend: If True, subtract the signal mean to eliminate zero-frequency DC offset.
 
     Returns:
@@ -406,3 +423,59 @@ def check_resonance_risk(
         "matched_mode": best_mode if is_res else "none",
         "frequency_error_pct": min_err * 100.0,
     }
+
+
+@dataclass
+class StickSlipWindowResult:
+    """Stick-slip summary for one time window."""
+    ssi: float
+    severity: str
+    dominant_frequency_hz: float
+    dominant_period_s: float
+    sampling_rate_hz: float
+    duration_s: float
+    stalled_fraction: float  # fraction of samples with bit RPM below 1 rpm
+
+
+def analyze_stick_slip_window(
+    df: pd.DataFrame,
+    time_col: str = "time_s",
+    rpm_col: str = "bit_rpm",
+    max_dt_jitter: float = 0.01,
+) -> StickSlipWindowResult:
+    """Compute SSI and dominant oscillation frequency from a time window.
+
+    The sampling rate is inferred from ``time_col`` (seconds), which must be
+    uniformly spaced (relative jitter below ``max_dt_jitter``). The SSI uses the
+    window's max, min and mean RPM; the dominant frequency comes from Welch's PSD.
+
+    Raises:
+        ValueError: if the columns are missing, the time column is non-uniform,
+            or the window has fewer than 4 samples.
+    """
+    if time_col not in df.columns or rpm_col not in df.columns:
+        raise ValueError(f"Columns '{time_col}' and '{rpm_col}' are required.")
+    t = df[time_col].to_numpy(dtype=float)
+    rpm = df[rpm_col].to_numpy(dtype=float)
+    if len(t) < 4:
+        raise ValueError("At least 4 samples are required.")
+    dt = np.diff(t)
+    dt_med = float(np.median(dt))
+    if dt_med <= 0 or np.max(np.abs(dt - dt_med)) > max_dt_jitter * dt_med:
+        raise ValueError(
+            f"'{time_col}' must be uniformly sampled in seconds; resample before analysis."
+        )
+    fs = 1.0 / dt_med
+
+    ssi = float(compute_stick_slip_index(np.max(rpm), np.min(rpm), np.mean(rpm)))
+    welch = analyze_torsional_welch(rpm, sampling_rate=fs, nperseg=min(len(rpm), int(20 * fs)))
+    f_dom = welch.dominant_frequency
+    return StickSlipWindowResult(
+        ssi=ssi,
+        severity=str(classify_stick_slip_severity(ssi)),
+        dominant_frequency_hz=f_dom,
+        dominant_period_s=(1.0 / f_dom) if f_dom > 0 else float("nan"),
+        sampling_rate_hz=fs,
+        duration_s=float(t[-1] - t[0]),
+        stalled_fraction=float(np.mean(rpm < 1.0)),
+    )

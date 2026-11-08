@@ -6,9 +6,9 @@ Validates the complete drilling mechanics and optimization pipeline:
 2. Ingestion & schema harmonization
 3. Rig state classification
 4. Physics engine: Teale MSE, Dupriest MSE, D-exponent, Hydraulics
-5. Dynamics engine: Stick-Slip FFT, Bit Bounce shocks, PDC Wear
-6. Optimization engine: Founder Point detection & Operating Envelope Road Map
-7. Business ROI & Cost Savings calculation
+5. Dynamics: stick-slip on a simulated time window, WOB variability proxy, wear index
+6. Founder point detection per formation
+7. Road map per formation (WOB setpoint, ROP projection, time and cost arithmetic)
 """
 
 from pathlib import Path
@@ -21,8 +21,8 @@ from src.data.rig_state import RigState, RigStateClassifier
 from src.physics.mse import teale_mse, dupriest_mse, mechanical_efficiency
 from src.physics.d_exponent import jorden_shirley_d_exponent, rehm_mcclendon_dc_exponent
 from src.physics.hydraulics import nozzle_tfa, hydraulic_horsepower_per_sq_in
-from src.dynamics.stick_slip import compute_stick_slip_index, analyze_torsional_fft, drillstring_torsional_natural_frequency
-from src.dynamics.bit_bounce import compute_axial_vibration_index, detect_axial_shocks
+from src.dynamics.stick_slip import analyze_stick_slip_window, drillstring_torsional_natural_frequency
+from src.dynamics.bit_bounce import detect_axial_shocks
 from src.dynamics.wear_model import evaluate_bit_wear_state
 from src.optimizer.founder_point import FounderPointAnalyzer
 from src.optimizer.road_map import RoadMapOptimizer
@@ -90,16 +90,16 @@ def test_complete_drilling_pipeline_end_to_end(tmp_path: Path):
     hsi = hydraulic_horsepower_per_sq_in(delta_p_bit=dp_bit, flow_rate=550.0, bit_diameter=bit_diam_in)
     assert 1.0 <= hsi <= 10.0  # Industry standard HSI window
 
-    # Step 5: Dynamics Engine Execution
-    rpm_vals = df_active["rpm"]
-    ssi = compute_stick_slip_index(rpm_max=rpm_vals.max(), rpm_min=rpm_vals.min(), rpm_avg=rpm_vals.mean())
-    assert ssi >= 0.0
-
-    fft_result = analyze_torsional_fft(signal=df_active["torque"].values, sampling_rate=1.0)
+    # Step 5: Dynamics on a time window (stick-slip cannot be read from the depth log)
+    window = generator.generate_torsional_time_window(surface_rpm=90.0, wob_klbf=36.0, friction_coeff=0.5)
+    ss = analyze_stick_slip_window(window)
     f0, t0, harmonics = drillstring_torsional_natural_frequency(drillstring_length=2000.0)
-    assert 0.1 <= f0 <= 1.0
-    assert fft_result.dominant_frequency >= 0.0
+    assert ss.ssi > 1.0 and ss.stalled_fraction > 0.0
+    assert 2.0 <= ss.dominant_period_s <= 10.0
+    # The lumped BHA model oscillates below the uniform-string quarter-wave estimate
+    assert ss.dominant_frequency_hz < f0
 
+    # WOB variability proxy on the depth log
     shock_df, shock_summary = detect_axial_shocks(df_active["wob"].values)
     assert shock_summary.total_samples == len(df_active)
 
@@ -109,17 +109,17 @@ def test_complete_drilling_pipeline_end_to_end(tmp_path: Path):
     wear_eval = evaluate_bit_wear_state(cumulative_energy_ft_lbf=float(cum_energy.iloc[-1]))
     assert 0.0 <= wear_eval.wear_grade_continuous <= 8.0
 
-    # Step 6: Optimizer Engine - Founder Point Detection
+    # Step 6: Founder point per formation
     analyzer = FounderPointAnalyzer(bit_diameter_in=bit_diam_in)
-    fp_result = analyzer.analyze(df_active)
-    assert fp_result.regime in ["founder_detected", "pre_founder", "post_founder"]
-    assert fp_result.wob_recommended > 0.0
+    fp = analyzer.analyze_by_formation(df_active)
+    assert set(fp) == {"Shale", "Sandstone"}
+    assert all(r.regime == "founder_detected" for r in fp.values())
 
-    # Step 7: Operational Roadmap & Business ROI
+    # Step 7: Road map per formation, projection derived from the fitted response
     optimizer = RoadMapOptimizer(founder_analyzer=analyzer, default_day_rate_usd=60000.0)
-    opt_result = optimizer.optimize_section(df_active, section_length_m=150.0)
-
-    assert opt_result.recommended_wob_klbf > 0.0
-    assert opt_result.projected_rop_m_hr >= opt_result.baseline_rop_m_hr
-    assert opt_result.hours_saved >= 0.0
-    assert opt_result.cost_savings_usd >= 0.0
+    plans = optimizer.optimize_by_formation(df_active)
+    for name, plan in plans.items():
+        assert plan.formation == name
+        assert plan.projection_available
+        assert plan.recommended_wob_klbf <= plan.wob_founder_limit_klbf
+        assert np.isclose(plan.cost_savings_usd, plan.hours_saved * 2500.0, atol=15.0)

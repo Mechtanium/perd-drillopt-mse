@@ -1,20 +1,20 @@
 """
 Rig State Classification Module
 ================================
-Identifies the operational state of the drilling rig from continuous telemetry channels.
+Identifies the operational state of the rig from surface channels (WOB, RPM, flow, ROP).
 Distinguishes between:
-- DRILLING_ON_BOTTOM: Active rotary drilling into formation (WOB > 0, RPM > 0, Flow > 0, ROP > 0)
-- DRILLING_SLIDING: Steerable mud motor drilling without surface drillstring rotation (RPM_surf ~ 0)
-- REAMING_ROTATING: Circulating and rotating while not on bottom (hole conditioning)
-- CIRCULATING_OFF_BOTTOM: Mud pumps active without drillstring rotation or bottom contact
-- CONNECTION_STATIC: No pumping, no rotation, slips set, adding/removing pipe stand
+- DRILLING_ROTARY: On bottom, pumping, penetrating and rotating
+- DRILLING_SLIDING: On bottom, pumping and penetrating without surface rotation (motor)
+- REAMING: Pumping and rotating without drilling (hole conditioning)
+- CIRCULATING: Pumping without rotation and without drilling
+- CONNECTION: No pumping, no rotation, no WOB
+- TRIPPING_OR_STATIC: Any other combination
 
 Author: Tiago Meilan
 Project: DrillOpt-Engine
 """
 
 from enum import Enum
-from typing import Optional
 import numpy as np
 import pandas as pd
 
@@ -43,33 +43,43 @@ class RigStateClassifier:
         self.min_flow_gpm = min_flow_gpm
         self.min_rop_m_hr = min_rop_m_hr
 
-    def classify_row(
-        self,
-        wob: float,
-        rpm: float,
-        flow: float,
-        rop: float,
-    ) -> RigState:
-        """Determines the rig state for a single point of telemetry."""
-        is_pumping = flow >= self.min_flow_gpm
-        is_rotating = rpm >= self.min_rpm
-        is_on_bottom = wob >= self.min_wob_klbf
-        is_penetrating = rop >= self.min_rop_m_hr
+    def _classify(self, wob, rpm, flow, rop) -> np.ndarray:
+        """Single rule set shared by ``classify_row`` and ``classify_dataframe``.
 
-        if is_on_bottom and is_pumping and is_penetrating:
-            if is_rotating:
-                return RigState.DRILLING_ROTARY
-            else:
-                return RigState.DRILLING_SLIDING
-        elif is_pumping:
-            if is_rotating:
-                return RigState.REAMING
-            else:
-                return RigState.CIRCULATING
-        elif not is_pumping and not is_rotating and not is_on_bottom:
-            return RigState.CONNECTION
-        else:
-            return RigState.TRIPPING_OR_STATIC
+        Rules, evaluated in order:
+        1. on bottom (WOB), pumping and penetrating (ROP): rotating -> DRILLING_ROTARY,
+           not rotating -> DRILLING_SLIDING
+        2. otherwise pumping and rotating -> REAMING
+        3. otherwise pumping -> CIRCULATING
+        4. no pumping, no rotation, no WOB -> CONNECTION
+        5. anything else -> TRIPPING_OR_STATIC
+        Bit depth vs hole depth is not used, so on/off bottom is inferred from WOB only.
+        """
+        wob, rpm, flow, rop = (np.nan_to_num(np.asarray(x, dtype=float)) for x in (wob, rpm, flow, rop))
+        pumping = flow >= self.min_flow_gpm
+        rotating = rpm >= self.min_rpm
+        on_bottom = wob >= self.min_wob_klbf
+        penetrating = rop >= self.min_rop_m_hr
+        drilling = on_bottom & pumping & penetrating
+        conditions = [
+            drilling & rotating,
+            drilling & ~rotating,
+            ~drilling & pumping & rotating,
+            ~drilling & pumping & ~rotating,
+            ~pumping & ~rotating & ~on_bottom,
+        ]
+        choices = [
+            RigState.DRILLING_ROTARY.value,
+            RigState.DRILLING_SLIDING.value,
+            RigState.REAMING.value,
+            RigState.CIRCULATING.value,
+            RigState.CONNECTION.value,
+        ]
+        return np.select(conditions, choices, default=RigState.TRIPPING_OR_STATIC.value)
+
+    def classify_row(self, wob: float, rpm: float, flow: float, rop: float) -> RigState:
+        """Rig state for a single sample (same rules as ``classify_dataframe``)."""
+        return RigState(str(self._classify([wob], [rpm], [flow], [rop])[0]))
 
     def classify_dataframe(
         self,
@@ -81,44 +91,17 @@ class RigStateClassifier:
         output_col: str = "rig_state",
     ) -> pd.DataFrame:
         """
-        Applies rig state classification to an entire telemetry DataFrame.
-        Adds `output_col` and a boolean column `is_on_bottom`.
+        Adds ``output_col`` with the rig state and a boolean ``is_on_bottom`` column
+        (True for rotary or sliding drilling). Missing channels are treated as zero.
         """
         df_out = df.copy()
-
-        # Fill NaNs with 0 for thresholding
-        wob_series = df_out[wob_col].fillna(0) if wob_col in df_out.columns else pd.Series(0, index=df_out.index)
-        rpm_series = df_out[rpm_col].fillna(0) if rpm_col in df_out.columns else pd.Series(0, index=df_out.index)
-        flow_series = df_out[flow_col].fillna(0) if flow_col in df_out.columns else pd.Series(0, index=df_out.index)
-        rop_series = df_out[rop_col].fillna(0) if rop_col in df_out.columns else pd.Series(0, index=df_out.index)
-
-        is_pumping = flow_series >= self.min_flow_gpm
-        is_rotating = rpm_series >= self.min_rpm
-        is_on_bottom = wob_series >= self.min_wob_klbf
-        is_penetrating = rop_series >= self.min_rop_m_hr
-
-        conditions = [
-            is_on_bottom & is_pumping & is_penetrating & is_rotating,
-            is_on_bottom & is_pumping & is_penetrating & (~is_rotating),
-            is_pumping & is_rotating & (~is_on_bottom),
-            is_pumping & (~is_rotating) & (~is_on_bottom),
-            (~is_pumping) & (~is_rotating) & (~is_on_bottom),
-        ]
-
-        choices = [
-            RigState.DRILLING_ROTARY.value,
-            RigState.DRILLING_SLIDING.value,
-            RigState.REAMING.value,
-            RigState.CIRCULATING.value,
-            RigState.CONNECTION.value,
-        ]
-
-        df_out[output_col] = np.select(conditions, choices, default=RigState.TRIPPING_OR_STATIC.value)
+        zeros = np.zeros(len(df_out))
+        get = lambda c: df_out[c].to_numpy(dtype=float) if c in df_out.columns else zeros  # noqa: E731
+        df_out[output_col] = self._classify(get(wob_col), get(rpm_col), get(flow_col), get(rop_col))
         df_out["is_on_bottom"] = df_out[output_col].isin([
             RigState.DRILLING_ROTARY.value,
             RigState.DRILLING_SLIDING.value,
         ])
-
         return df_out
 
     @staticmethod

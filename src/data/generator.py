@@ -1,32 +1,51 @@
 """
-Synthetic & Benchmark Drilling Telemetry Generator
-===================================================
-High-fidelity physical simulation of drilling dynamics and surface/downhole telemetry:
-- Stratified geological layers: Sandstone, Shale, Limestone, Dolomite with realistic UCS & Gamma
-- Physics-coupled cutting mechanics: linear cutting regime transitioning into Founder Point saturation
-- Mechanical Specific Energy (MSE) explosion upon bit balling / over-foundering
-- Intermittent stick-slip torsional limit cycles in high-friction / hard rocks
-- Bit bounce axial vibrations across interbedded formation transitions
-- Sensor Gaussian noise and measurement artifacts
-- Dual export: CWLS LAS 2.0 (via `lasio`) and Apache Parquet formats
+Synthetic Benchmark Drilling Data Generator
+===========================================
+Produces the synthetic benchmark well used throughout this repository. Two kinds
+of data are generated, because they live on different axes:
+
+1. ``generate_profile``: a **depth-indexed** surface log (0.2 m default step) with
+   depth, ROP, WOB, surface RPM, surface torque, flow, SPP, gamma and a formation
+   label. WOB follows periodic ramps (similar to drill-off / step tests) so that the
+   ROP-WOB response, including the founder, can be identified per formation.
+
+2. ``generate_torsional_time_window``: a short **time-indexed** window (seconds, at a
+   given sampling rate) of downhole bit RPM and surface torque, produced by a
+   one-degree-of-freedom torsional pendulum (drillstring spring + lumped BHA inertia)
+   with velocity-weakening bit friction. Stick-slip is a time-domain phenomenon with
+   periods of a few seconds, so it cannot be seen in a depth log sampled every
+   ~0.2 m (roughly one sample every 30-60 s at typical ROP). This window is what the
+   stick-slip / spectral functions are meant to consume.
+
+Ground truth (founder WOB, UCS, friction) lives in the ``FormationLayer`` table, not
+in the generated DataFrame, so the analysis code cannot read the answers from it.
+
+Model assumptions specific to this generator (not field-calibrated):
+- ROP is linear in (WOB - threshold) up to the founder WOB. Above the founder the
+  incremental slope drops to ``post_founder_slope_fraction`` of the linear slope and
+  a quadratic penalty makes ROP roll over (bit balling / inefficient cutting).
+- ROP scales with RPM**0.85, with (flow/500)**0.35 and with 10000/UCS.
+- Surface torque = bit torque (mu * WOB * D / 3) + depth-dependent drag.
+- SPP = parasitic losses (empirical Q**1.78 scaling) + bit nozzle drop computed with
+  the standard orifice equation from ``src.physics.hydraulics``.
 
 Author: Tiago Meilan
 Project: DrillOpt-Engine
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 import lasio
 import numpy as np
 import pandas as pd
 
-from .unit_converter import UnitConverter
+from ..physics.hydraulics import bit_pressure_drop, nozzle_tfa
 
 
 @dataclass
 class FormationLayer:
-    """Geological formation layer properties."""
+    """Geological layer properties used by the generator (the ground truth)."""
     name: str
     top_depth_m: float
     bottom_depth_m: float
@@ -35,176 +54,105 @@ class FormationLayer:
     gamma_std_api: float
     friction_coeff: float
     founder_wob_klbf: float
-    stick_slip_susceptibility: float  # 0.0 (immune) to 1.0 (extreme stick-slip risk)
-    drillability_k: float = 1.0       # Empirical drillability index
+    drillability_k: float = 1.0       # Dimensionless drillability multiplier
 
 
 DEFAULT_FORMATIONS: List[FormationLayer] = [
-    FormationLayer(
-        name="Shale",
-        top_depth_m=2000.0,
-        bottom_depth_m=2120.0,
-        ucs_psi=8000.0,
-        gamma_mean_api=110.0,
-        gamma_std_api=8.0,
-        friction_coeff=0.28,
-        founder_wob_klbf=24.0,
-        stick_slip_susceptibility=0.15,
-        drillability_k=1.1,
-    ),
-    FormationLayer(
-        name="Sandstone",
-        top_depth_m=2120.0,
-        bottom_depth_m=2240.0,
-        ucs_psi=12000.0,
-        gamma_mean_api=48.0,
-        gamma_std_api=6.0,
-        friction_coeff=0.35,
-        founder_wob_klbf=32.0,
-        stick_slip_susceptibility=0.25,
-        drillability_k=0.95,
-    ),
-    FormationLayer(
-        name="Limestone",
-        top_depth_m=2240.0,
-        bottom_depth_m=2360.0,
-        ucs_psi=22000.0,
-        gamma_mean_api=28.0,
-        gamma_std_api=5.0,
-        friction_coeff=0.46,
-        founder_wob_klbf=38.0,
-        stick_slip_susceptibility=0.75,
-        drillability_k=0.70,
-    ),
-    FormationLayer(
-        name="Dolomite",
-        top_depth_m=2360.0,
-        bottom_depth_m=2450.0,
-        ucs_psi=28000.0,
-        gamma_mean_api=18.0,
-        gamma_std_api=4.0,
-        friction_coeff=0.52,
-        founder_wob_klbf=42.0,
-        stick_slip_susceptibility=0.90,
-        drillability_k=0.55,
-    ),
-    FormationLayer(
-        name="Sandstone_Lower",
-        top_depth_m=2450.0,
-        bottom_depth_m=2500.0,
-        ucs_psi=11500.0,
-        gamma_mean_api=52.0,
-        gamma_std_api=7.0,
-        friction_coeff=0.34,
-        founder_wob_klbf=30.0,
-        stick_slip_susceptibility=0.20,
-        drillability_k=1.0,
-    ),
+    FormationLayer("Shale", 2000.0, 2120.0, 8000.0, 110.0, 8.0, 0.28, 24.0, 1.10),
+    FormationLayer("Sandstone", 2120.0, 2240.0, 12000.0, 48.0, 6.0, 0.35, 32.0, 0.95),
+    FormationLayer("Limestone", 2240.0, 2360.0, 22000.0, 28.0, 5.0, 0.46, 38.0, 0.70),
+    FormationLayer("Dolomite", 2360.0, 2450.0, 28000.0, 18.0, 4.0, 0.52, 42.0, 0.55),
+    FormationLayer("Sandstone_Lower", 2450.0, 2500.0, 11500.0, 52.0, 7.0, 0.34, 30.0, 1.00),
 ]
 
-
-def create_randomized_formations(
-    rng: np.random.Generator,
-    start_depth_m: float = 2000.0,
-    end_depth_m: float = 2500.0,
-) -> List[FormationLayer]:
-    """Generates a randomized geological column with realistic physical stratigraphy."""
-    span = end_depth_m - start_depth_m
-    t1 = start_depth_m + span * float(rng.uniform(0.20, 0.28))
-    t2 = start_depth_m + span * float(rng.uniform(0.44, 0.52))
-    t3 = start_depth_m + span * float(rng.uniform(0.68, 0.76))
-    t4 = start_depth_m + span * float(rng.uniform(0.88, 0.94))
-
-    return [
-        FormationLayer(
-            name="Shale",
-            top_depth_m=start_depth_m,
-            bottom_depth_m=round(t1, 1),
-            ucs_psi=float(rng.normal(8000.0, 500.0)),
-            gamma_mean_api=float(rng.normal(110.0, 6.0)),
-            gamma_std_api=8.0,
-            friction_coeff=float(rng.uniform(0.25, 0.32)),
-            founder_wob_klbf=float(rng.uniform(22.0, 26.0)),
-            stick_slip_susceptibility=0.15,
-            drillability_k=float(rng.uniform(1.05, 1.20)),
-        ),
-        FormationLayer(
-            name="Sandstone",
-            top_depth_m=round(t1, 1),
-            bottom_depth_m=round(t2, 1),
-            ucs_psi=float(rng.normal(12000.0, 800.0)),
-            gamma_mean_api=float(rng.normal(48.0, 5.0)),
-            gamma_std_api=6.0,
-            friction_coeff=float(rng.uniform(0.32, 0.38)),
-            founder_wob_klbf=float(rng.uniform(30.0, 35.0)),
-            stick_slip_susceptibility=0.25,
-            drillability_k=float(rng.uniform(0.90, 1.05)),
-        ),
-        FormationLayer(
-            name="Limestone",
-            top_depth_m=round(t2, 1),
-            bottom_depth_m=round(t3, 1),
-            ucs_psi=float(rng.normal(22000.0, 1200.0)),
-            gamma_mean_api=float(rng.normal(28.0, 4.0)),
-            gamma_std_api=5.0,
-            friction_coeff=float(rng.uniform(0.42, 0.49)),
-            founder_wob_klbf=float(rng.uniform(36.0, 41.0)),
-            stick_slip_susceptibility=0.75,
-            drillability_k=float(rng.uniform(0.65, 0.75)),
-        ),
-        FormationLayer(
-            name="Dolomite",
-            top_depth_m=round(t3, 1),
-            bottom_depth_m=round(t4, 1),
-            ucs_psi=float(rng.normal(28000.0, 1500.0)),
-            gamma_mean_api=float(rng.normal(18.0, 3.0)),
-            gamma_std_api=4.0,
-            friction_coeff=float(rng.uniform(0.48, 0.55)),
-            founder_wob_klbf=float(rng.uniform(40.0, 45.0)),
-            stick_slip_susceptibility=0.90,
-            drillability_k=float(rng.uniform(0.50, 0.60)),
-        ),
-        FormationLayer(
-            name="Sandstone_Lower",
-            top_depth_m=round(t4, 1),
-            bottom_depth_m=end_depth_m,
-            ucs_psi=float(rng.normal(11500.0, 700.0)),
-            gamma_mean_api=float(rng.normal(52.0, 5.0)),
-            gamma_std_api=7.0,
-            friction_coeff=float(rng.uniform(0.31, 0.36)),
-            founder_wob_klbf=float(rng.uniform(28.0, 33.0)),
-            stick_slip_susceptibility=0.20,
-            drillability_k=float(rng.uniform(0.95, 1.10)),
-        ),
-    ]
+# Channels written to disk. Parquet additionally carries the formation label.
+LOG_CHANNELS: Tuple[Tuple[str, str, str, str], ...] = (
+    # (column, LAS mnemonic, LAS unit, description)
+    ("depth", "DEPTH", "M", "Measured Depth"),
+    ("rop", "ROP", "M/HR", "Rate of Penetration"),
+    ("wob", "WOB", "KLBF", "Weight on Bit (surface)"),
+    ("rpm", "RPM", "RPM", "Surface Rotary Speed"),
+    ("torque", "TORQUE", "FT-LBF", "Surface Torque"),
+    ("flow", "FLOW", "GPM", "Pump Flow Rate"),
+    ("spp", "SPP", "PSI", "Standpipe Pressure"),
+    ("gamma", "GR", "GAPI", "Gamma Ray"),
+)
 
 
 class DrillingDataGenerator:
-    """
-    Simulates high-resolution, physics-coupled drilling telemetry.
-    Models ROP response, founder saturation, stick-slip limit cycles, and bit bounce.
-    """
+    """Generates the synthetic benchmark depth log and torsional time windows."""
 
     def __init__(
         self,
         bit_diameter_in: float = 8.5,
         mud_weight_ppg: float = 10.2,
+        nozzles_32nds: Sequence[float] = (16, 16, 16),
         formations: Optional[List[FormationLayer]] = None,
         random_seed: Optional[int] = 42,
+        wob_threshold_klbf: float = 3.0,
+        post_founder_slope_fraction: float = 0.2,
+        rop_noise_m_hr: float = 0.4,
     ):
         self.bit_diameter_in = bit_diameter_in
         self.mud_weight_ppg = mud_weight_ppg
+        self.tfa_in2 = nozzle_tfa(list(nozzles_32nds))
         self.bit_area_in2 = (np.pi / 4.0) * (bit_diameter_in ** 2)
         self.random_seed = random_seed
         self.rng = np.random.default_rng(random_seed)
         self.formations = formations if formations is not None else DEFAULT_FORMATIONS
+        self.wob_threshold_klbf = wob_threshold_klbf
+        self.post_founder_slope_fraction = post_founder_slope_fraction
+        self.rop_noise_m_hr = rop_noise_m_hr
 
     def _get_formation_at_depth(self, depth_m: float) -> FormationLayer:
-        """Finds the active formation layer corresponding to a measured depth."""
+        """Returns the layer containing ``depth_m`` (top inclusive, bottom exclusive)."""
         for layer in self.formations:
-            if layer.top_depth_m <= depth_m <= layer.bottom_depth_m:
+            if layer.top_depth_m <= depth_m < layer.bottom_depth_m:
                 return layer
         return self.formations[-1]
+
+    def rop_wob_response(
+        self,
+        wob_klbf: Union[float, np.ndarray],
+        founder_wob_klbf: Union[float, np.ndarray],
+    ) -> np.ndarray:
+        """Noise-free normalized ROP response to WOB used by the generator.
+
+        Linear in (WOB - threshold) up to the founder WOB; beyond it the incremental
+        slope falls to ``post_founder_slope_fraction`` and a quadratic term makes the
+        response roll over. Returned in units of "linear slope x klbf".
+        """
+        w = np.asarray(wob_klbf, dtype=float)
+        wf = np.asarray(founder_wob_klbf, dtype=float)
+        w0 = self.wob_threshold_klbf
+        linear = np.maximum(0.0, w - w0)
+        excess = np.maximum(0.0, w - wf)
+        above = (wf - w0) + self.post_founder_slope_fraction * excess - excess ** 2 / wf
+        return np.where(w <= wf, linear, np.maximum(0.0, above))
+
+    def expected_rop(
+        self,
+        wob_klbf: Union[float, np.ndarray],
+        founder_wob_klbf: Union[float, np.ndarray],
+        drillability_k: Union[float, np.ndarray],
+        ucs_psi: Union[float, np.ndarray],
+        rpm: Union[float, np.ndarray],
+        flow_gpm: Union[float, np.ndarray],
+    ) -> np.ndarray:
+        """Noise-free ROP (m/hr) of the generator for the given conditions.
+
+        The linear slope is scaled so that ROP at the founder is
+        32 m/hr x drillability x (10000 / UCS) x (RPM / 100)^0.85 x (flow / 500)^0.35.
+        """
+        founder = np.asarray(founder_wob_klbf, dtype=float)
+        ref_scale = 32.0 / np.maximum(1.0, founder - self.wob_threshold_klbf)
+        return (
+            ref_scale * self.rop_wob_response(wob_klbf, founder)
+            * np.asarray(drillability_k, dtype=float)
+            * (10000.0 / np.asarray(ucs_psi, dtype=float))
+            * (np.asarray(rpm, dtype=float) / 100.0) ** 0.85
+            * (np.asarray(flow_gpm, dtype=float) / 500.0) ** 0.35
+        )
 
     def generate_profile(
         self,
@@ -214,188 +162,169 @@ class DrillingDataGenerator:
         base_rpm: float = 120.0,
         base_flow_gpm: float = 550.0,
         add_founder_sweeps: bool = True,
+        sweep_length_m: float = 35.0,
     ) -> pd.DataFrame:
         """
-        Generates continuous telemetry depth profile across all geological formations.
+        Generates a depth-indexed surface drilling log.
 
         Parameters
         ----------
-        start_depth_m : float
-            Starting measured depth (meters).
-        end_depth_m : float
-            Ending measured depth (meters).
-        depth_step_m : float
-            Depth interval increment (meters).
+        start_depth_m, end_depth_m, depth_step_m : float
+            Measured depth range and step (meters).
         base_rpm : float
-            Nominal surface rotary speed (RPM).
+            Surface rotary speed setpoint (RPM). A top drive holds this nearly constant.
         base_flow_gpm : float
-            Nominal mud flow rate (GPM).
+            Pump flow rate setpoint (gpm).
         add_founder_sweeps : bool
-            Whether to inject realistic WOB drill-off / ramp sweeps that trigger
-            the founder point saturation regime.
+            If True, WOB ramps from 14 klbf to 1.22 x founder WOB every
+            ``sweep_length_m`` meters, so both sides of the founder are sampled.
+            If False, WOB is held near 0.88 x founder (no exploration).
+        sweep_length_m : float
+            Length of one WOB ramp in meters.
 
         Returns
         -------
         pd.DataFrame
-            Telemetry dataframe containing canonical channels:
-            depth, rop, wob, rpm, torque, flow, spp, gamma,
-            along with physics ground-truth: formation, ucs_psi, mse_psi, ssi.
+            Columns: depth, rop, wob, rpm, torque, flow, spp, gamma, formation.
+            No derived or ground-truth quantities are included.
         """
-        depths = np.arange(start_depth_m, end_depth_m + depth_step_m, depth_step_m)
-        n_samples = len(depths)
+        depths = np.round(np.arange(start_depth_m, end_depth_m + depth_step_m / 2, depth_step_m), 4)
+        n = len(depths)
+        rng = self.rng
 
-        # Allocate channel arrays
-        wob_arr = np.zeros(n_samples)
-        rpm_arr = np.zeros(n_samples)
-        rop_arr = np.zeros(n_samples)
-        torque_arr = np.zeros(n_samples)
-        flow_arr = np.zeros(n_samples)
-        spp_arr = np.zeros(n_samples)
-        gamma_arr = np.zeros(n_samples)
-        formation_names: List[str] = []
-        ucs_arr = np.zeros(n_samples)
-        ssi_arr = np.zeros(n_samples)
-        founder_wob_arr = np.zeros(n_samples)
+        layers = [self._get_formation_at_depth(d) for d in depths]
+        founder = np.array([lay.founder_wob_klbf for lay in layers])
+        ucs = np.array([lay.ucs_psi for lay in layers])
+        mu = np.array([lay.friction_coeff for lay in layers])
+        drill_k = np.array([lay.drillability_k for lay in layers])
 
-        # Formation boundaries for bit bounce detection
-        boundary_depths = [f.top_depth_m for f in self.formations if f.top_depth_m > start_depth_m]
+        flow = base_flow_gpm + rng.normal(0.0, 4.0, n)
+        rpm = base_rpm + rng.normal(0.0, 1.5, n)
 
-        for i, d in enumerate(depths):
-            fm = self._get_formation_at_depth(d)
-            formation_names.append(fm.name)
-            ucs_arr[i] = fm.ucs_psi
-            founder_wob = fm.founder_wob_klbf
-            founder_wob_arr[i] = founder_wob
+        if add_founder_sweeps:
+            phase = ((depths - start_depth_m) % sweep_length_m) / sweep_length_m
+            wob_target = 14.0 + phase * (founder * 1.22 - 14.0)
+        else:
+            wob_target = founder * 0.88 + 1.0 * np.sin(depths / 12.0)
+        wob = np.maximum(2.0, wob_target + rng.normal(0.0, 0.45, n))
 
-            # Base operational commands
-            flow = base_flow_gpm + self.rng.normal(0, 4.0)
-            rpm_cmd = base_rpm + self.rng.normal(0, 1.5)
+        rop_clean = self.expected_rop(wob, founder, drill_k, ucs, rpm, flow)
+        rop = np.maximum(0.2, rop_clean + rng.normal(0.0, self.rop_noise_m_hr, n))
 
-            # WOB profile: realistic operational variation + step tests / founder sweeps
-            rel_depth_in_layer = (d - fm.top_depth_m) / max(1.0, (fm.bottom_depth_m - fm.top_depth_m))
-            
-            if add_founder_sweeps:
-                # Drill-off / WOB sweep pattern: ramps from 12 klbf up to 1.25x founder WOB
-                # creating periodic founder saturation zones to benchmark optimizer
-                cycle_phase = (d % 35.0) / 35.0  # 35m drill-off sweep cycle
-                wob_target = 14.0 + cycle_phase * (founder_wob * 1.22 - 14.0)
-            else:
-                wob_target = founder_wob * 0.88 + 3.0 * np.sin(d / 12.0)
+        # Surface torque: bit torque (1/3 mu WOB D) with extra friction above founder + drag
+        w_norm = wob / founder
+        mu_eff = mu * (1.0 + np.maximum(0.0, w_norm - 1.0) * 0.85)
+        bit_torque = (1.0 / 3.0) * mu_eff * (wob * 1000.0) * (self.bit_diameter_in / 12.0)
+        drag = 0.95 * depths
+        torque = np.maximum(100.0, bit_torque + drag + rng.normal(0.0, 120.0, n))
 
-            # Bit bounce effect near layer boundaries (axial vibration)
-            bounce_wob = 0.0
-            for b_depth in boundary_depths:
-                dist = abs(d - b_depth)
-                if dist < 2.5:  # within 2.5 meters of boundary
-                    # Damped harmonic oscillation
-                    bounce_wob += 7.5 * np.exp(-dist / 1.0) * np.cos(2.0 * np.pi * dist / 0.5)
+        # SPP: empirical parasitic losses + bit nozzle drop (orifice equation)
+        mw_factor = (self.mud_weight_ppg / 10.0) ** 0.8
+        parasitic = 0.008 * flow ** 1.78 * (depths / 1000.0) * mw_factor
+        bit_drop = bit_pressure_drop(self.mud_weight_ppg, flow, self.tfa_in2)
+        spp = np.maximum(500.0, parasitic + bit_drop + rng.normal(0.0, 18.0, n))
 
-            wob = max(2.0, wob_target + bounce_wob + self.rng.normal(0, 0.45))
-            wob_arr[i] = wob
+        gamma = np.array([rng.normal(lay.gamma_mean_api, lay.gamma_std_api) for lay in layers])
+        gamma = np.clip(gamma, 5.0, 200.0)
 
-            # Stick-slip torsional dynamics
-            # Risk increases with high WOB, hard/frictional formation, and lower RPM
-            wob_ratio = wob / founder_wob
-            ss_excitation = fm.stick_slip_susceptibility * (wob_ratio ** 1.8) * (100.0 / max(50.0, rpm_cmd))
-            ssi = float(np.clip(ss_excitation + self.rng.normal(0, 0.04), 0.05, 1.45))
-            ssi_arr[i] = ssi
-
-            # Instantaneous / oscillatory RPM response when stick-slip occurs
-            if ssi > 0.5:
-                # Oscillations between 0 and 2.5x base RPM
-                rpm_fluctuation = ssi * base_rpm * np.sin(2.0 * np.pi * d / 0.8)
-                rpm_actual = float(np.clip(rpm_cmd + rpm_fluctuation, 0.0, 2.5 * base_rpm))
-            else:
-                rpm_actual = float(max(10.0, rpm_cmd + self.rng.normal(0, 1.2)))
-            rpm_arr[i] = rpm_actual
-
-            # Cutting Physics: Rate of Penetration (ROP)
-            # Reference rock UCS = 10,000 psi
-            rock_strength_factor = 10000.0 / fm.ucs_psi
-            cleaning_factor = (flow / 500.0) ** 0.35
-            speed_factor = (rpm_actual / 100.0) ** 0.85
-
-            # Founder Point Transition:
-            # For WOB < WOB_founder: Linear cutting regime
-            # For WOB >= WOB_founder: ROP saturates, rolls over, and bit balls up
-            w_norm = wob / founder_wob
-            if w_norm <= 1.0:
-                # Linear regime with slight hydraulic softening as w_norm approaches 1
-                rop_response = w_norm * (1.0 - 0.08 * (w_norm ** 2))
-            else:
-                # Floundering regime: severe ROP drop-off due to chip recutting & balling
-                over_wob = w_norm - 1.0
-                rop_response = 0.92 * np.exp(-1.8 * (over_wob ** 1.4))
-
-            base_rop_m_hr = (
-                32.0
-                * fm.drillability_k
-                * rock_strength_factor
-                * speed_factor
-                * cleaning_factor
-                * rop_response
-            )
-
-            # Add bit bounce disturbance and sensor Gaussian noise
-            rop_noise = self.rng.normal(0, 0.4)
-            rop = float(max(0.2, base_rop_m_hr + rop_noise))
-            rop_arr[i] = rop
-
-            # Torque Physics: Bit torque + drillstring drag
-            # T_bit = 1/3 * mu * WOB * D_bit
-            # Convert WOB (klbf) to lbf: wob * 1000
-            # Bit torque in ft-lbf:
-            # Over-foundering increases friction and bit chatter dramatically
-            mu_effective = fm.friction_coeff * (1.0 + max(0.0, w_norm - 1.0) * 0.85)
-            bit_torque = (1.0 / 3.0) * mu_effective * (wob * 1000.0) * (self.bit_diameter_in / 12.0)
-            drillstring_drag = 0.95 * d  # parasitic drag increasing with depth
-            torque_noise = self.rng.normal(0, 120.0)
-            torque = float(max(100.0, bit_torque + drillstring_drag + torque_noise))
-            torque_arr[i] = torque
-
-            # Standpipe Pressure (SPP):
-            # Parasitic line losses (~ Q^1.8 * depth) + bit nozzle pressure drop (~ Q^2)
-            parasitic_loss = 0.0035 * (flow ** 1.78) * (d / 1000.0)
-            bit_nozzle_drop = 0.0042 * (flow ** 2.0)
-            spp_noise = self.rng.normal(0, 18.0)
-            spp = float(max(500.0, parasitic_loss + bit_nozzle_drop + spp_noise))
-            spp_arr[i] = spp
-
-            # Gamma Ray (API)
-            gamma = float(np.clip(
-                self.rng.normal(fm.gamma_mean_api, fm.gamma_std_api),
-                5.0,
-                200.0
-            ))
-            gamma_arr[i] = gamma
-            flow_arr[i] = flow
-
-        # Mechanical Specific Energy (Teale, 1965)
-        # MSE = (WOB / A_bit) + (120 * pi * RPM * Torque) / (A_bit * ROP)
-        # Imperial: WOB in lbf, Torque in ft-lbf, ROP in ft/hr, Bit Area in in2 -> MSE in psi
-        wob_lbf = wob_arr * 1000.0
-        rop_ft_hr = rop_arr / 0.3048
-        axial_term = wob_lbf / self.bit_area_in2
-        torsional_term = (120.0 * np.pi * rpm_arr * torque_arr) / (self.bit_area_in2 * np.maximum(rop_ft_hr, 0.1))
-        mse_arr = axial_term + torsional_term
-
-        df = pd.DataFrame({
+        return pd.DataFrame({
             "depth": np.round(depths, 2),
-            "rop": np.round(rop_arr, 2),
-            "wob": np.round(wob_arr, 2),
-            "rpm": np.round(rpm_arr, 1),
-            "torque": np.round(torque_arr, 1),
-            "flow": np.round(flow_arr, 1),
-            "spp": np.round(spp_arr, 1),
-            "gamma": np.round(gamma_arr, 1),
-            "formation": formation_names,
-            "ucs_psi": np.round(ucs_arr, 0),
-            "founder_wob": np.round(founder_wob_arr, 2),
-            "ssi": np.round(ssi_arr, 3),
-            "mse_psi": np.round(mse_arr, 1),
+            "rop": np.round(rop, 2),
+            "wob": np.round(wob, 2),
+            "rpm": np.round(rpm, 1),
+            "torque": np.round(torque, 1),
+            "flow": np.round(flow, 1),
+            "spp": np.round(spp, 1),
+            "gamma": np.round(gamma, 1),
+            "formation": [lay.name for lay in layers],
         })
 
-        return df
+    def generate_torsional_time_window(
+        self,
+        surface_rpm: float,
+        wob_klbf: float,
+        friction_coeff: float,
+        duration_s: float = 60.0,
+        sampling_rate_hz: float = 50.0,
+        string_length_m: float = 2000.0,
+        static_to_dynamic_friction: float = 1.5,
+        bha_inertia_kg_m2: float = 170.0,
+        damping_nms_rad: float = 30.0,
+        velocity_weakening_rad_s: float = 5.0,
+        pipe_od_m: float = 0.127,
+        pipe_id_m: float = 0.1086,
+        shear_modulus_pa: float = 79.3e9,
+        integration_dt_s: float = 1e-3,
+        discard_initial_s: float = 10.0,
+    ) -> pd.DataFrame:
+        """Simulates a time window of torsional dynamics with a 1-DOF pendulum model.
+
+        Model: the top drive turns at constant speed Omega; the drillpipe is a
+        torsional spring k = G * Jp / L; the BHA is a lumped inertia J; the bit sees
+        a friction torque T_c = mu * WOB * D / 3 that is higher at rest (static) and
+        decays exponentially with bit speed (velocity weakening). The bit sticks when
+        its speed reaches zero and stays stuck until the spring torque exceeds the
+        static friction torque. Integration is explicit Euler at ``integration_dt_s``.
+
+        This is the classical lumped-parameter picture of stick-slip, not a calibrated
+        model: inertia, damping and friction law parameters are illustrative.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns: time_s, surface_rpm, bit_rpm, surface_torque_ft_lbf, sampled at
+            ``sampling_rate_hz``, after discarding the first ``discard_initial_s``.
+        """
+        if sampling_rate_hz <= 0 or integration_dt_s <= 0:
+            raise ValueError("sampling_rate_hz and integration_dt_s must be positive.")
+        rng = self.rng
+        jp = np.pi / 32.0 * (pipe_od_m ** 4 - pipe_id_m ** 4)
+        k = shear_modulus_pa * jp / string_length_m                     # N*m/rad
+        t_c = friction_coeff * wob_klbf * 4448.2216 * (self.bit_diameter_in * 0.0254) / 3.0
+        omega_s = surface_rpm * 2.0 * np.pi / 60.0
+        weak_ref = velocity_weakening_rad_s
+
+        def friction(w: float) -> float:
+            return t_c * (1.0 + (static_to_dynamic_friction - 1.0) * np.exp(-w / weak_ref))
+
+        # Start from the steady-rotation equilibrium; small torque noise perturbs it
+        w = omega_s
+        twist = (friction(w) + damping_nms_rad * w) / k
+        stuck = False
+        total_steps = int(round((duration_s + discard_initial_s) / integration_dt_s))
+        every = max(1, int(round(1.0 / (sampling_rate_hz * integration_dt_s))))
+        noise = rng.normal(0.0, 0.02 * t_c, total_steps)
+
+        out_t, out_w, out_tq = [], [], []
+        for i in range(total_steps):
+            spring = k * twist
+            if stuck:
+                if spring > static_to_dynamic_friction * t_c:
+                    stuck = False
+                else:
+                    w = 0.0
+            if not stuck:
+                acc = (spring - damping_nms_rad * w - friction(w) + noise[i]) / bha_inertia_kg_m2
+                w_new = w + acc * integration_dt_s
+                if w_new <= 0.0:
+                    w_new = 0.0
+                    stuck = True
+                w = w_new
+            twist += (omega_s - w) * integration_dt_s
+            if i % every == 0:
+                out_t.append(i * integration_dt_s)
+                out_w.append(w)
+                out_tq.append(spring)
+
+        t = np.asarray(out_t)
+        keep = t >= discard_initial_s
+        n_out = int(keep.sum())
+        return pd.DataFrame({
+            "time_s": np.round(t[keep] - discard_initial_s, 6),
+            "surface_rpm": np.full(n_out, float(surface_rpm)),
+            "bit_rpm": np.asarray(out_w)[keep] * 60.0 / (2.0 * np.pi),
+            "surface_torque_ft_lbf": np.asarray(out_tq)[keep] / 1.3558179483314,
+        })
 
     def export_dataset(
         self,
@@ -405,23 +334,10 @@ class DrillingDataGenerator:
         well_name: str = "BENCHMARK_WELL_01",
     ) -> Tuple[Path, Optional[Path]]:
         """
-        Exports the generated drilling telemetry to Parquet and CWLS LAS 2.0.
+        Exports the depth log to Parquet and (optionally) LAS 2.0.
 
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Drilling telemetry dataframe.
-        parquet_path : Union[str, Path]
-            Destination path for Parquet file.
-        las_path : Optional[Union[str, Path]]
-            Destination path for CWLS LAS file.
-        well_name : str
-            Well name identifier for the LAS header.
-
-        Returns
-        -------
-        Tuple[Path, Optional[Path]]
-            Paths to the written Parquet and LAS files.
+        Both files carry the same numeric channels with the same units. The formation
+        label is a string, so it is only stored in the Parquet file.
         """
         p_parquet = Path(parquet_path)
         p_parquet.parent.mkdir(parents=True, exist_ok=True)
@@ -434,26 +350,11 @@ class DrillingDataGenerator:
 
             las = lasio.LASFile()
             las.well.WELL.value = well_name
-            las.well.FLD.value = "BENCHMARK_DRILLOPT_BASIN"
-            las.well.CNTY.value = "USA"
+            las.well.FLD.value = "SYNTHETIC_BENCHMARK"
             las.well.NULL.value = -999.25
-
-            # Required canonical drilling curves
-            las.append_curve("DEPTH", df["depth"].values, unit="M", descr="Measured Depth")
-            las.append_curve("ROP", df["rop"].values, unit="M/HR", descr="Rate of Penetration")
-            las.append_curve("WOB", df["wob"].values, unit="KLBF", descr="Weight on Bit")
-            las.append_curve("RPM", df["rpm"].values, unit="RPM", descr="Rotary Speed")
-            las.append_curve("TORQUE", df["torque"].values, unit="FT-LBF", descr="Surface Torque")
-            las.append_curve("FLOW", df["flow"].values, unit="GPM", descr="Pump Flow Rate")
-            las.append_curve("SPP", df["spp"].values, unit="PSI", descr="Standpipe Pressure")
-            las.append_curve("GAMMA", df["gamma"].values, unit="GAPI", descr="Gamma Ray")
-
-            # Additional physics curves if present
-            if "mse_psi" in df.columns:
-                las.append_curve("MSE", df["mse_psi"].values, unit="PSI", descr="Mechanical Specific Energy")
-            if "ssi" in df.columns:
-                las.append_curve("SSI", df["ssi"].values, unit="UNITLESS", descr="Stick Slip Severity Index")
-
+            for col, mnem, unit, descr in LOG_CHANNELS:
+                if col in df.columns:
+                    las.append_curve(mnem, df[col].values, unit=unit, descr=descr)
             las.write(str(p_las), version=2.0)
 
         return p_parquet, p_las
@@ -463,26 +364,13 @@ def generate_benchmark_files(
     output_dir: Union[str, Path] = "data/processed",
     start_depth: float = 2000.0,
     end_depth: float = 2500.0,
-    random_seed: Optional[int] = 42,
-    randomize_formations: bool = False,
+    random_seed: int = 42,
 ) -> Tuple[Path, Path]:
     """
-    Convenience function to generate and save standard benchmark files:
-    `data/processed/benchmark_drilling.parquet` and
-    `data/processed/benchmark_drilling.las`.
-
-    When `randomize_formations=True`, randomly jitters formation thicknesses,
-    boundaries, and UCS to simulate a completely new physical well.
+    Generates ``benchmark_drilling.parquet`` and ``benchmark_drilling.las`` with the
+    default formation table and a fixed seed, so the files are reproducible.
     """
-    rng = np.random.default_rng(random_seed)
-    formations = None
-    if randomize_formations:
-        formations = create_randomized_formations(rng, start_depth_m=start_depth, end_depth_m=end_depth)
-
-    generator = DrillingDataGenerator(
-        formations=formations,
-        random_seed=random_seed,
-    )
+    generator = DrillingDataGenerator(random_seed=random_seed)
     df = generator.generate_profile(start_depth_m=start_depth, end_depth_m=end_depth)
 
     out_dir = Path(output_dir)
@@ -496,4 +384,3 @@ def generate_benchmark_files(
 if __name__ == "__main__":
     pq, las = generate_benchmark_files()
     print(f"Generated benchmark files:\n  - Parquet: {pq}\n  - LAS: {las}")
-

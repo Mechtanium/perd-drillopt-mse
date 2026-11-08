@@ -1,11 +1,12 @@
 """
-Drilling Optimization & Parameter Road Mapping Package
-=======================================================
-Autonomous real-time and post-well drilling parameter optimization:
-- Founder Point detection via piecewise linear regression & curvature analysis
-- Safe operating parameter envelope (WOB, RPM, Flow)
-- Stick-slip mitigation constraint (SSI < 0.5)
-- Business ROI and financial cost savings calculator
+Drilling Parameter Optimization Package
+=======================================
+Post-well analysis of a depth log, one formation at a time:
+- Founder point detection (hinge regression of ROP on WOB, after Dupriest & Koederitz 2005)
+- WOB recommendation within the tested range and top-drive torque limit
+- ROP projection from the fitted ROP-WOB response (can be negative), with the
+  resulting drilling time and rig cost arithmetic
+- Recovery check against the synthetic benchmark (``validation``)
 
 Author: Tiago Meilan
 Project: DrillOpt-Engine

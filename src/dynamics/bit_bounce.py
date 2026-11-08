@@ -1,15 +1,19 @@
-"""Axial vibration and bit bounce dynamics analysis.
+"""WOB variability and WOB spike / drop detection (axial-load proxies).
 
 Implements:
-- Rolling standard deviation and variance of Weight on Bit (WOB).
-- Dimensionless Axial Vibration Index (AVI).
-- Detection and characterization of axial shock events (off-bottom bounce and impact spikes).
+- Rolling coefficient of variation of WOB, called here the Axial Vibration Index (AVI).
+- Detection of samples where WOB drops near zero or spikes above its rolling baseline.
 
-References:
-    - Dareing, D. W., & Livesay, B. J. (1968). Longitudinal and Angular Drill String
-      Vibrations with Roller Bit Drilling. Journal of Engineering for Industry, 90(4), 671-679.
-    - Dunayevsky, V. A., Abbassian, F., & Judzis, A. (1993). Dynamic Stability of
-      Drillstrings Under Random Excitation. SPE 26344.
+Scope and limits: real bit bounce is an axial vibration at roughly 1-10 Hz and is
+measured with downhole accelerometers or high-frequency downhole WOB. Applied to
+surface WOB from a depth log (one sample every ~30-60 s while drilling), these
+functions only describe load variability between samples: they are proxies and do
+not measure axial vibration. The AVI severity bands below are this project's own
+heuristics.
+
+Reference for the underlying phenomenon:
+    - Dareing, D. W., & Livesay, B. J. (1968). Longitudinal and Angular Drill-String
+      Vibrations With Damping. Journal of Engineering for Industry, 90(4), 671-679.
 """
 
 from dataclasses import dataclass
@@ -43,7 +47,7 @@ def compute_axial_vibration_index(
     Or if use_variance is True:
         AVI_var = (sigma_WOB / mu_WOB)^2
 
-    Physical Interpretation:
+    Severity bands (project heuristics, not calibrated):
         - AVI < 0.25: Smooth axial drilling (stable cutter engagement).
         - 0.25 <= AVI < 0.50: Moderate axial vibration.
         - 0.50 <= AVI < 1.00: High axial vibration, intermittent bit unloading.

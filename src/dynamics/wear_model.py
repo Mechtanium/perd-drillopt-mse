@@ -1,18 +1,19 @@
-"""PDC cutter wear modeling based on mechanical energy dissipation.
+"""Relative bit-wear index based on excess mechanical energy.
 
 Formulations:
-- Cumulative dissipated frictional energy:
-    E_dissipated = integral( max(0, MSE - UCS) * dV )
-  where dV = A_b * dDepth.
-- PDC cutter dull grading estimation on the standard IADC 0 to 8 scale.
-- Remaining Useful Life (RUL) estimation in footage and dissipated energy.
+- Cumulative energy spent above rock strength:
+    E_excess = integral( max(0, MSE - UCS) * dV ),  dV = A_b * dDepth.
+- A 0-8 wear index: 8 * min(1, E_excess / E_capacity)^exponent.
 
-References:
-    - Glowka, D. A. (1989). Use of Single-Cutter Data in the Analysis of PDC Bit Designs:
-      Part 1—Development of a PDC Cutting Force Model. JPT, 41(08), 850-859.
-    - Pessier, R. C., & Damschen, M. S. (1993). Hybrid Bits Offer Extended Life in
-      Abrasive Formations. SPE/IADC 25734.
-    - IADC Dull Grading System for Fixed Cutter (PDC) Bits.
+Scope and limits: this is a relative index for comparing intervals, not a dull-grade
+prediction. E_capacity has no calibration (the 1e8 ft-lbf default is arbitrary), MSE
+from surface torque includes drillstring drag, and UCS is used where confined rock
+strength would be more appropriate. The 0-8 range mirrors the scale of the IADC
+cutting-structure dull grade only for readability; the output is not an IADC grade.
+
+Reference for MSE:
+    - Teale, R. (1965). The Concept of Specific Energy in Rock Drilling.
+      Int. J. Rock Mech. Min. Sci., 2(1), 57-73.
 """
 
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ class CutterWearState:
     cumulative_energy_dissipated_ft_lbf: float
     cumulative_energy_dissipated_mj: float
     wear_grade_continuous: float  # 0.0 to 8.0
-    iadc_wear_grade_integer: int  # 0 to 8
+    wear_grade_integer: int  # 0 to 8
     remaining_energy_capacity_mj: float
     remaining_footage_estimate: Optional[float]
     wear_condition: str  # 'New', 'Light', 'Moderate', 'Worn', 'Dull / Pulled'
@@ -122,29 +123,25 @@ def estimate_cutter_wear_grade(
     exponent: float = 1.0,
     energy_unit: str = "ft-lbf",
 ) -> Union[Tuple[float, int], Tuple[np.ndarray, np.ndarray]]:
-    """Estimate PDC cutter wear grade on the standard IADC 0 to 8 scale.
+    """Map excess energy to a relative 0-8 wear index (not an IADC dull grade).
 
     Formulation:
         wear_continuous = 8.0 * min(1.0, (E_dissipated / E_capacity)^exponent)
-        wear_iadc       = round(wear_continuous)   in {0, 1, ..., 8}
+        wear_int        = round(wear_continuous)   in {0, 1, ..., 8}
 
-    IADC Dull Grading:
-        - 0: No wear (pristine cutters)
-        - 1-2: Light wear (chamfer worn / minor diamond table flat)
-        - 3-5: Moderate wear (normal progression)
-        - 6-7: Severe wear (diamond table delamination / severe flat)
-        - 8: 100% dull / total diamond loss
+    Index bands used for the condition label (project convention):
+        - 0: New, 1-2: Light, 3-5: Moderate, 6-7: Worn, 8: Dull
 
     Args:
         cumulative_dissipated_energy: Dissipated energy accumulated by bit.
         energy_capacity: Total dissipated energy required to reach terminal wear (grade 8).
             Default is 1.0e8 ft-lbf (~135.6 MJ).
-        exponent: Wear progression shape factor (1.0 = linear Archard wear).
+        exponent: Wear progression shape factor (1.0 = linear in energy).
         energy_unit: 'ft-lbf' or 'MJ'. If 'MJ', energy_capacity should also be in MJ.
 
     Returns:
-        For scalar input: Tuple of (continuous_wear_grade, integer_iadc_grade).
-        For array/Series input: Tuple of (continuous_wear_array, integer_iadc_array).
+        For scalar input: Tuple of (continuous_wear_grade, integer_wear_index).
+        For array/Series input: Tuple of (continuous_wear_array, integer_wear_array).
     """
     if energy_capacity <= 0:
         raise ValueError("energy_capacity must be strictly positive.")
@@ -221,7 +218,7 @@ def evaluate_bit_wear_state(
         cumulative_energy_dissipated_ft_lbf=cumulative_energy_ft_lbf,
         cumulative_energy_dissipated_mj=e_mj,
         wear_grade_continuous=float(w_cont),
-        iadc_wear_grade_integer=int(w_int),
+        wear_grade_integer=int(w_int),
         remaining_energy_capacity_mj=rem_mj,
         remaining_footage_estimate=rem_footage,
         wear_condition=cond,

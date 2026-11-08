@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "drillopt-engine"
 version = "0.1.0"
-description = "Real-Time Drilling Mechanics, Mechanical Specific Energy (MSE) & Dysfunction Detection Tool"
+description = "Drilling mechanics library (MSE, d-exponent, bit hydraulics, founder point) validated on a synthetic benchmark well"
 authors = [
     { name = "Tiago Meilan", email = "meilantiago@gmail.com" }
 ]
@@ -18,7 +18,6 @@ dependencies = [
     "scipy>=1.11.0",
     "pyarrow>=14.0.0",
     "lasio>=0.31",
-    "scikit-learn>=1.3.0",
 ]
 
 [tool.pytest.ini_options]

@@ -1,14 +1,16 @@
 """Drilling dynamics modules for DrillOpt-Engine.
 
 Submodules:
-    - stick_slip: Stick-Slip Severity Index (SSI), torsional resonance f0 = c_s / (4L),
-      spectral FFT and Welch PSD analysis.
-    - bit_bounce: Axial vibration index, rolling dispersion of WOB, and shock detection.
-    - wear_model: Mechanical energy dissipation, PDC cutter wear grading (0 to 8 IADC scale).
+    - stick_slip: SSI, torsional f0 = c_s / (4L), FFT / Welch PSD. Time-indexed data only.
+    - bit_bounce: WOB dispersion index and WOB spike / drop detection. On a depth log
+      these are load-variability proxies, not measurements of axial vibration.
+    - wear_model: Relative excess-energy wear index (not a calibrated dull grade).
 """
 
 from .stick_slip import (
     SpectralAnalysisResult,
+    StickSlipWindowResult,
+    analyze_stick_slip_window,
     analyze_torsional_fft,
     analyze_torsional_welch,
     check_resonance_risk,
@@ -40,6 +42,8 @@ __all__ = [
     "analyze_torsional_welch",
     "check_resonance_risk",
     "SpectralAnalysisResult",
+    "analyze_stick_slip_window",
+    "StickSlipWindowResult",
     # Bit Bounce & Axial
     "compute_axial_vibration_index",
     "classify_bit_bounce_severity",

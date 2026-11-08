@@ -244,7 +244,7 @@ def test_cumulative_dissipated_energy():
 
 
 def test_estimate_cutter_wear_grade():
-    """Test IADC 0 to 8 cutter wear grade estimation."""
+    """Test the relative 0-8 wear index."""
     capacity = 1.0e8  # ft-lbf
 
     # Zero energy -> Grade 0
@@ -282,7 +282,31 @@ def test_evaluate_bit_wear_state():
 
     assert isinstance(state, CutterWearState)
     assert pytest.approx(state.wear_grade_continuous, rel=1e-4) == 2.0
-    assert state.iadc_wear_grade_integer == 2
+    assert state.wear_grade_integer == 2
     assert state.wear_condition == "Light"
     # Remaining capacity: 75% left -> remaining footage ~ 3 * 500 = 1500 ft
     assert pytest.approx(state.remaining_footage_estimate, rel=1e-4) == 1500.0
+
+
+def test_stick_slip_window_from_time_series():
+    """SSI and dominant frequency from a uniformly sampled time window."""
+    from src.dynamics.stick_slip import analyze_stick_slip_window
+
+    fs, f = 50.0, 0.2  # 5 s stick-slip period
+    t = np.arange(0, 60.0, 1.0 / fs)
+    rpm = np.clip(120.0 + 150.0 * np.sin(2 * np.pi * f * t), 0.0, None)
+    res = analyze_stick_slip_window(pd.DataFrame({"time_s": t, "bit_rpm": rpm}))
+    assert res.sampling_rate_hz == pytest.approx(fs)
+    assert res.dominant_frequency_hz == pytest.approx(f, abs=0.03)
+    assert res.ssi > 1.0 and res.severity == "Severe"
+    assert res.stalled_fraction > 0.0
+
+
+def test_stick_slip_window_rejects_non_uniform_axis():
+    """A depth-like, irregular index must not be treated as a time axis."""
+    from src.dynamics.stick_slip import analyze_stick_slip_window
+
+    depth = np.cumsum(np.random.default_rng(0).uniform(0.1, 0.3, 200))
+    df = pd.DataFrame({"time_s": depth, "bit_rpm": np.full(200, 120.0)})
+    with pytest.raises(ValueError, match="uniformly sampled"):
+        analyze_stick_slip_window(df)
