@@ -1,11 +1,8 @@
-# Core scientific & petroleum computing
-numpy>=1.26.0
-pandas>=2.1.0
-scipy>=1.11.0
-pyarrow>=14.0.0
-lasio>=0.31
-
-# Quality assurance & testing
-pytest>=7.4.0
-pytest-cov>=4.1.0
-ruff>=0.1.0
+# The workflow's own Python dependencies. The build installs perd-worker
+# itself, so it is not listed here. The list of the original is in
+# docs/UPSTREAM_requirements.txt.
+numpy==2.4.1
+pandas==3.1.2
+scipy==1.18.1
+pyarrow==27.0.0
+lasio==0.34

@@ -1,0 +1,17 @@
+# PERD's build and Store settings for this workflow.
+# Guide: https://perd.app/docs/workflows/publishing/#compute-class-perdtoml
+
+[compute]
+# small is 2 vCPU and 8 GiB. The method is a grid search of hinge lines with
+# numpy and needs no GPU. Measured on the session machine, analyze takes 0.7 s
+# on the synthetic well of 2,501 rows and 3.5 s on a log of 100,000 rows, with
+# a peak of 333 MB for the whole Python process. The recovery study takes about
+# 0.2 s per seed.
+class = "small"
+
+[workflow]
+summary = "Founder point detection per formation from ROP and WOB with hinge regression, a WOB road map, mechanical specific energy and a held-out check against simple benchmarks, on a synthetic benchmark well."
+tags = ["oil-and-gas", "drilling", "mse", "founder-point", "rop", "weight-on-bit", "optimization"]
+category = "Drilling"
+license = "MIT"
+homepage = "https://github.com/Mechtanium/perd-drillopt-mse"

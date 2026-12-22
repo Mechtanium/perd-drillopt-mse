@@ -1,0 +1,11 @@
+# Core scientific & petroleum computing
+numpy>=1.26.0
+pandas>=2.1.0
+scipy>=1.11.0
+pyarrow>=14.0.0
+lasio>=0.31
+
+# Quality assurance & testing
+pytest>=7.4.0
+pytest-cov>=4.1.0
+ruff>=0.1.0
