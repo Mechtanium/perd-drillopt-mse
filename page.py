@@ -30,22 +30,18 @@ def formations_of(run: pl.Run) -> list:
 
 
 # --------------------------------------------------------------------- sidebar
-table, problem = "", None
+data = None
 with pl.sidebar:
     pl.header("Depth log")
-    source = pl.radio("Source", ["Synthetic benchmark well", "Upload CSV"], key="source")
+    source = pl.radio("Source", ["Synthetic benchmark well", "My file"], key="source")
     seed = 42
-    if source == "Upload CSV":
-        uploaded = pl.file_uploader(
+    if source == "My file":
+        data = pl.get_data(
             "Depth log",
-            type=["csv"],
-            key="upload",
-            help="Columns depth (m), rop (m/hr), wob (klbf), rpm (rev/min), torque (ft-lbf) and an optional formation column.",
+            type="json",
+            key="data",
+            help="A list of records with the fields depth (m), rop (m/hr), wob (klbf), rpm (rev/min), torque (ft-lbf) and an optional formation. tools/to_json.py in the workflow's repository makes one from a CSV file.",
         )
-        if uploaded is not None:
-            table = uploaded.read().decode("utf-8", errors="replace")
-            if not table.strip():
-                problem = "The file is empty."
     else:
         seed = pl.number_input("Noise seed", 0, 2**31 - 1, 42, 1, key="seed", help="Seed 42 gives the published table of the original.")
 
@@ -69,11 +65,9 @@ pl.markdown(
     "The **founder point** is the weight on bit above which the rate of penetration stops rising in proportion to WOB and the mechanical specific energy climbs. "
     "The workflow fits a hinge line of ROP against WOB in each formation, reports the breakpoint as the founder and recommends 90 % of it."
 )
-if problem:
-    pl.markdown(f"**The file cannot be used.** {problem}")
-elif source == "Upload CSV" and not table:
-    pl.caption("Upload a CSV file in the sidebar to begin.")
-ready = problem is None and (source != "Upload CSV" or bool(table))
+ready = source != "My file" or data is not None
+if not ready:
+    pl.caption("Choose a file with Depth log in the sidebar to begin.")
 
 road_tab, study_tab, mse_tab = pl.tabs(["Road map", "Recovery study", "MSE of one reading"], key="tabs")
 
@@ -82,7 +76,7 @@ with road_tab:
         "Analyze the log",
         callable=analyze,
         kwargs={
-            "table": table,
+            **({} if data is None else {"data": data}),
             "seed": int(seed),
             "bit_diameter_in": float(bit_diameter_in),
             "safety_factor": float(safety_factor),
@@ -100,7 +94,7 @@ with road_tab:
     run_line(run, "The synthetic well takes about one second, and a log of 100,000 rows takes about four seconds.")
     pl.progress(run, field=2, total=5, where=(0, "status"), label=9, key="analyze_progress")
 
-    names = formations_of(run) or (SYNTHETIC_FORMATIONS if source != "Upload CSV" else ["All"])
+    names = formations_of(run) or (SYNTHETIC_FORMATIONS if source != "My file" else ["All"])
     formation = pl.selectbox("Formation", names, key="formation")
     founder_row = [(0, "founder"), (1, formation)]
     plan_row = [(0, "plan"), (1, formation)]
@@ -111,7 +105,7 @@ with road_tab:
     b.metric("Quadratic peak, benchmark (klbf)", run, field=6, fmt=".2f", where=founder_row)
     c.metric("Recommended WOB (klbf)", run, field=3, fmt=".1f", where=plan_row)
     d.metric("Projected ROP change (%)", run, field=6, fmt="+.1f", where=plan_row)
-    if source != "Upload CSV":
+    if source != "My file":
         a, b = pl.columns(2)
         a.metric("True founder of the generator (klbf)", run, field=7, fmt=".1f", where=founder_row)
         b.metric("Noise-free ROP change (%)", run, field=8, fmt="+.1f", where=holdout_row)

@@ -12,7 +12,9 @@ import threading
 from collections import deque
 from typing import Any, AsyncIterator, Iterator
 
-from perd_worker import WorkflowStreamInput, WorkflowStreamOutput, workflow
+from perd_worker import WorkflowData, WorkflowStreamInput, WorkflowStreamOutput, workflow
+
+from user_files import table_of
 
 # One row type for analyze, so the page can filter the stream by its first field.
 Row = WorkflowStreamOutput[str, str, float, float, float, float, float, float, float, str]
@@ -131,6 +133,7 @@ async def analyze(
     day_rate_usd: float = 50000.0,
     block_m: float = 35.0,
     curve_bins: int = 25,
+    data: WorkflowData = None,
 ) -> Row:
     """Find the founder point per formation, recommend a WOB and score the fit on held-out depth blocks.
 
@@ -146,7 +149,10 @@ async def analyze(
     - ``("sample", formation, depth, WOB, ROP, MSE psi, fitted ROP, torque, RPM, "")``
 
     The true founder and the noise-free gain are NaN for an uploaded log.
+
+    ``data`` is a file with the same columns from PERD's file manager and takes the place of ``table``.
     """
+    table = await asyncio.to_thread(table_of, table, data)
     _check("seed", seed, 0, 2**31 - 1)
     _check("curve_bins", curve_bins, 5, 200)
     settings = _settings(

@@ -43,7 +43,11 @@ where:
 | `mse_stream` | bidirectional stream | MSE and its rolling median for a live stream of readings |
 | `founder_from_samples` | input stream | Founder analysis of one interval from a stream of readings, as JSON text |
 
-An uploaded log is CSV text with the columns `depth` (m), `rop` (m/hr), `wob` (klbf), `rpm` (rev/min) and `torque` (ft-lbf), and an optional `formation` column. Common mnemonics such as `DEPT`, `ROPA`, `SWOB` and `TORQ` are also accepted. With no upload, the operations use the synthetic benchmark well of the original, so a first run needs no data.
+A log of your own has the columns `depth` (m), `rop` (m/hr), `wob` (klbf), `rpm` (rev/min) and `torque` (ft-lbf), and an optional `formation` column. Common mnemonics such as `DEPT`, `ROPA`, `SWOB` and `TORQ` are also accepted. Without one, the operations use the synthetic benchmark well of the original, so a first run needs no data.
+
+## A file of your own
+
+On the page, choose **My file** and press **Depth log**. The button offers the JSON files of PERD's file manager, and the operations read the chosen one themselves. A file is a list of records with the names of the columns above, such as `[{"depth": 2100.0, "rop": 18.2, "wob": 21.5, "rpm": 120, "torque": 9800}, ...]`. `python tools/to_json.py table.csv` turns a CSV file into one. In a call from Python, pass a connected file as `data`, or CSV text as `table`.
 
 ## Results
 
